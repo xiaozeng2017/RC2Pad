@@ -47,7 +47,7 @@ android/        遥控器端 App（纯 Java，无第三方依赖）
   build.sh                纯命令行构建脚本（aapt2 + javac + d8 + apksigner）
 
 pc/             PC 端接收器（C# / .NET Framework 4.x）
-  AoaReceiver_v16.cs      AOA 接收 + ViGEm 手柄 + 震动转发
+  AoaReceiver_v19.cs      AOA 接收 + ViGEm 手柄 + 震动转发（同步 IO 版）
   RumbleTest2.cs          手动打震动，参数：大马达 小马达 毫秒
   RumbleStop.cs           连发零帧强行停震
   RumbleProbe.cs          XInput 通道探针
@@ -85,11 +85,27 @@ docs/
 现在有三层保险：
 
 1. PC 端停震时连发 5 帧零
-2. PC 端 3 秒没收到新反馈，主动归零（v16）
-3. App 端 600 ms 没有新指令，强制淡出到 0（v24）
+2. PC 端只在马达值**真的变化**时才刷新保活时间戳，2.5 秒没有新变化强制归零（v19）
+3. App 端 400 ms 没有新指令强制淡出到 0（v26）；重连后 300 ms 内的帧直接丢弃，
+   防止管道里残留的旧帧一上来就被重播
 
 任何一层单独生效都够用。第 3 层最狠：哪怕你把线拔了、程序杀了，
 遥控器最多半秒就自己闭嘴。
+
+---
+
+## 两个踩过的坑（v19 / v26 修的）
+
+**异步 OVERLAPPED 的生命周期是错的。** v16 用异步 WinUSB 读写，等待超时返回时
+IO 请求其实还挂在内核里，对应的 `OVERLAPPED` 结构体已经出了作用域，GC 一搬就
+写坏内存；又没有 `CancelIoEx`，下一轮还 `ResetEvent` 同一个事件，状态越走越乱。
+现象就是进程卡死在 WinUSB 调用里，`Stop-Process` 和 `taskkill /F` 都报"句柄无效"，
+只能重启电脑。v19 整条链路改成同步 IO，超时交给 `WinUsb_SetPipePolicy`
+（读 500 ms、写 400 ms）。
+
+**日志会反噬主线程。** Windows 控制台开了快速编辑模式，鼠标一选中文字，
+所有 `Console.WriteLine` 全部阻塞，日志线程卡住、震动线程跟着卡。v19 默认只写
+文件（超过 2 MB 自动轮转成 `.old`），要回显就加 `-console` 参数。
 
 ---
 
@@ -108,7 +124,7 @@ bash android/build.sh
 **PC**
 
 ```bash
-csc /target:exe /platform:anycpu /r:Nefarius.ViGEm.Client.dll pc/AoaReceiver_v16.cs
+csc /target:exe /platform:anycpu /r:Nefarius.ViGEm.Client.dll pc/AoaReceiver_v19.cs
 ```
 
 需要自己装 [ViGEmBus](https://github.com/nefarius/ViGEmBus) 驱动，
