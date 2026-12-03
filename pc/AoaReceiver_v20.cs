@@ -295,8 +295,7 @@ static class Rc2PadV20
                     int got = 0;
                     if (SetupDiGetDeviceInterfaceDetail(set, ref did, buf, need, out got, IntPtr.Zero))
                     {
-                        int pathOffset = IntPtr.Size == 8 ? 8 : 4;
-                        string path = Marshal.PtrToStringUni(IntPtr.Add(buf, pathOffset));
+                        string path = Marshal.PtrToStringAuto(IntPtr.Add(buf, 4));
                         if (path != null)
                         {
                             string low = path.ToLower();
