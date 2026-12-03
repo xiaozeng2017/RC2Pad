@@ -13,10 +13,15 @@ import android.util.Log;
  * 把 Xbox 360 手柄的两个偏轴马达（ERM）合成成声音，从 RC2 的扬声器放出来。
  *
  * 音色定稿：单一 225 Hz 纯音，不叠谐波、不加噪声、不改音高。
- * 这是用户用频率发生器逐格比对出来的最接近手机震动马达的频点；
  * 表达强弱只靠振幅包络，音高全程钉死在 225 Hz。
  *
- * 数据来自 PC：AOA 下行帧 'RMBL' + large + small（各 1 字节，0..255）。
+ * v25 修的东西（都是“没人发指令它自己响”这一类）：
+ *   1) arm()：接管 accessory 的瞬间置一个 300ms 的丢弃窗口。
+ *      AOA 管道里可能还躺着上一轮没读完的 RMBL，重连后一读就播，
+ *      表现就是“重启遥控器它自己嗡”。窗口内的指令一律丢掉。
+ *   2) 起播先灌 100ms 静音，AudioTrack 里不会漏出上一轮的残留波形。
+ *   3) stop() 之后把 armedAt 也清掉，避免下次启动被旧时间戳挡住。
+ *   4) 看门狗从 600ms 收到 400ms：PC 那边一旦停发，这里更快闭嘴。
  */
 public final class Rumble {
 
@@ -31,25 +36,47 @@ public final class Rumble {
     private static volatile AudioTrack track = null;
     private static Thread worker = null;
     private static Context appCtx = null;
-    // 最后一次收到 RMBL 指令的时刻。超过 WATCHDOG_MS 没有新指令就强制闭嘴：
-    // USB 断了、接收器被杀、App 被切后台，都不该让喇叭一直嗡下去。
-    private static volatile long lastFeedAt = 0L;
-    private static final int WATCHDOG_MS = 600;
 
-    /** 服务启动时把 Context 递进来，用于把媒体音量顶到最大 */
+    /** 最后一次收到 RMBL 指令的时刻。超时没新指令就强制闭嘴。 */
+    private static volatile long lastFeedAt = 0L;
+    private static final int WATCHDOG_MS = 400;
+
+    /** 接管瞬间的丢弃窗口：这个时刻之前（含）收到的指令一律忽略 */
+    private static volatile long armedAt = 0L;
+
+    /** 诊断：被丢弃的残留指令条数 */
+    public static volatile long dropped = 0;
+
     public static void attach(Context c) {
         appCtx = c == null ? null : c.getApplicationContext();
     }
 
-    /** 诊断用：收到多少条震动指令、最新强度 */
+    /**
+     * 刚拿到 USB accessory 时调用。settleMs 内收到的震动指令全部丢弃，
+     * 目的就是把管道里上一轮的残留帧吃掉，而不是当成本次指令播出来。
+     */
+    public static void arm(int settleMs) {
+        armedAt = SystemClock.uptimeMillis() + (settleMs < 0 ? 0 : settleMs);
+        tgtLarge = 0;
+        tgtSmall = 0;
+        lastLarge = 0;
+        lastSmall = 0;
+        lastFeedAt = 0L;
+        Log.i(TAG, "arm: " + settleMs + "ms 内丢弃残留震动指令");
+    }
+
+    /** 诊断用 */
     public static volatile long packets = 0;
     public static volatile int lastLarge = 0;
     public static volatile int lastSmall = 0;
 
     private Rumble() {}
 
-    /** PC 下发一条震动指令 */
     public static void set(int large, int small) {
+        if (SystemClock.uptimeMillis() <= armedAt) {
+            dropped++;
+            return;   // 接管瞬间的残留，直接扔
+        }
         int l = clamp(large), s = clamp(small);
         tgtLarge = l;
         tgtSmall = s;
@@ -60,7 +87,6 @@ public final class Rumble {
         if (!running) start();
     }
 
-    /** 从缓冲区里取 2 字节（large, small） */
     public static void feed(byte[] b, int off) {
         if (b == null || b.length < off + 2) return;
         set(b[off] & 0xFF, b[off + 1] & 0xFF);
@@ -73,7 +99,6 @@ public final class Rumble {
     public static synchronized void start() {
         if (running) return;
         running = true;
-        // RC2 那颗小喇叭对 225 Hz 这种低频几乎不辐射，先把媒体音量顶满
         try {
             if (appCtx != null) {
                 AudioManager am = (AudioManager) appCtx.getSystemService(Context.AUDIO_SERVICE);
@@ -99,6 +124,10 @@ public final class Rumble {
         running = false;
         tgtLarge = 0;
         tgtSmall = 0;
+        lastLarge = 0;
+        lastSmall = 0;
+        armedAt = 0L;
+        lastFeedAt = 0L;
         AudioTrack t = track;
         track = null;
         if (t != null) {
@@ -152,10 +181,18 @@ public final class Rumble {
         }
 
         short[] pcm = new short[BLOCK];
+        short[] silence = new short[BLOCK];
+
+        // 起播先灌 100ms 静音：把缓冲里可能残留的上一轮波形顶出去
+        try {
+            for (int i = 0; i < 20; i++) t.write(silence, 0, BLOCK);
+        } catch (Throwable e) {
+            Log.w(TAG, "预灌静音失败: " + e);
+        }
+
         double ph = 0.0;
         double env = 0.0;
 
-        // 包络：攻 10 ms、放 70 ms，只做“起停”，不做音高变化
         final double dt = (double) BLOCK / SR;
         final double kAtt = 1.0 - Math.exp(-dt / 0.010);
         final double kRel = 1.0 - Math.exp(-dt / 0.070);
@@ -165,8 +202,8 @@ public final class Rumble {
             int l = tgtLarge;
             int s = tgtSmall;
             double target = (l > s ? l : s) / 255.0;
-            // 看门狗：600ms 没有新指令，一律当作“已经没人要震了”
-            if (SystemClock.uptimeMillis() - lastFeedAt > WATCHDOG_MS) target = 0.0;
+            // 看门狗：没有新指令就当作“已经没人要震了”
+            if (lastFeedAt == 0L || SystemClock.uptimeMillis() - lastFeedAt > WATCHDOG_MS) target = 0.0;
 
             env += (target > env ? kAtt : kRel) * (target - env);
 
@@ -174,8 +211,6 @@ public final class Rumble {
                 ph += inc;
                 if (ph > TWO_PI) ph -= TWO_PI;
                 double sig = Math.sin(ph) * env;
-                // 软削波把正弦压成圆角方波：音高仍钉在 225 Hz，但多出 675/1125 这些
-                // 整数倍泛音，小喇叭才推得动，响度能上一个台阶
                 double x = Math.tanh(sig * 2.4) / 0.98367;
                 int v = (int) Math.round(x * 32000.0);
                 if (v > 32767) v = 32767;
