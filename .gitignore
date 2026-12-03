@@ -1,0 +1,11 @@
+build/
+*.apk
+*.idsig
+*.jks
+keystore.jks
+*.dll
+bin/
+obj/
+__pycache__/
+*.wav
+*.mp3
