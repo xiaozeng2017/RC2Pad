@@ -21,19 +21,22 @@ import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 前台服务：Binder 读 RC2 摇杆 → AOA(Android Open Accessory) bulk 输出给电脑。
+ * 前台服务：Binder 读 RC2 摇杆 → AOA bulk 输出给电脑。
  *
- * AOA 由 PC 端发起（ACCESSORY_START），RC2 重新枚举为 18D1:2D01，
- * 本 App 监听 USB_ACCESSORY_ATTACHED 广播后打开 accessory 的 fd，
- * 把摇杆帧写进 bulk IN 端点。
- *
- * 帧格式（20 字节，小端）：
- *   0..3   magic "RC2A"
- *   4..7   seq (uint32)
- *   8..19  axes[6] (uint16 x6: lx ly rx ry lt rt)
+ * v25 修的几处结构性问题：
+ *   1) 所有 USB 写改走独立的发送队列 + 发送线程。
+ *      以前是在 Binder 回调线程里直接 out.write()，PC 那边一不读、管道一满，
+ *      write 就永久阻塞，回调线程跟着卡死，表现就是“摇杆计数冻住不动”。
+ *      现在回调只入队，队列满了丢最旧的，绝不阻塞回调。
+ *   2) 健康看门狗：发送 4 秒写不出去 → 重开 accessory；
+ *      摇杆 5 秒没有回调 → 重建 McuReader（Binder 侧卡死的自救）。
+ *   3) 接管 accessory 时调 Rumble.arm()，把管道里残留的旧震动帧丢掉，
+ *      避免“重连之后它自己嗡”。
  */
 public class GamepadService extends Service {
 
@@ -57,11 +60,10 @@ public class GamepadService extends Service {
     /** 诊断：6/174 按钮包计数与最近一条内容 */
     public static volatile int btnPackets = 0;
     public static volatile String lastBtnHex = "-";
-    /** 诊断：6/174 最近一次 payload 原样副本 */
     public static volatile byte[] btnRaw = null;
     public static volatile long lastBtnAt = 0L;
 
-    /** 诊断：系统输入层（KeyEvent / MotionEvent） */
+    /** 诊断：系统输入层 */
     public static volatile int keyPackets = 0;
     public static volatile String lastKeyDesc = "-";
     public static volatile int axisPackets = 0;
@@ -72,29 +74,44 @@ public class GamepadService extends Service {
     public static volatile int btnBits = 0;
     public static volatile int ltRaw = 0;
     public static volatile int rtRaw = 0;
-    /** 最近一次按键原始码，用于界面回显与后续重映射 */
     public static volatile int lastKeyCode = -1;
 
-    /** 所有写 USB 的地方共用这把锁，避免 RC2A / RC2R 帧交错 */
+    /** 所有写 USB 的地方共用这把锁 */
     static final Object WRITE_LOCK = new Object();
+
+    /** 发送队列：Binder 回调只入队，真正的 write 在 tx 线程里做 */
+    private static final ArrayBlockingQueue<byte[]> TXQ = new ArrayBlockingQueue<byte[]>(128);
+
     /** 透明管道：所有 DUML 包原样转发的输出流与计数 */
     static volatile FileOutputStream dumpOut = null;
     public static volatile int rawSent = 0;
     public static volatile int rawKeys = 0;
     private static volatile long rawSecStamp = 0L;
     private static volatile int rawSecCount = 0;
+    private static volatile long axisSecStamp = 0L;
+    private static volatile int axisSecCount = 0;
     static final java.util.HashSet<Integer> rawKeySet = new java.util.HashSet<Integer>();
 
-    /** 视频解码器（由 MainActivity 绑定 Surface 后启动） */
+    /** 视频解码器 */
     public static final VideoDecoder video = new VideoDecoder();
 
     private McuReader reader;
     private UsbManager usbManager;
     private ParcelFileDescriptor accFd;
-    private FileOutputStream accOut;
+    private volatile FileOutputStream accOut;
     private FileInputStream accIn;
     private Thread readThread;
     private Thread watchThread;
+    private Thread txThread;
+    private Thread healthThread;
+
+    private volatile boolean txRunning = false;
+    private volatile boolean healthRunning = false;
+    private volatile long lastTxOk = 0L;
+    private volatile int txDropped = 0;
+    private volatile int readerRestarts = 0;
+    /** 每次开 accessory 递增，用来踢掉上一代读线程 */
+    private volatile int readGen = 0;
 
     private final AtomicInteger seq = new AtomicInteger();
     private volatile int frameCount = 0;
@@ -135,7 +152,6 @@ public class GamepadService extends Service {
         return sb.toString();
     }
 
-    /** 完整十六进制，最多 limit 字节，尾部标注总长 */
     private static final char[] HEXC = "0123456789ABCDEF".toCharArray();
     private static String hexN(byte[] b, int limit) {
         if (b == null) return "-";
@@ -149,22 +165,36 @@ public class GamepadService extends Service {
         return sb.toString();
     }
 
+    /** 入队一帧，队列满就丢最旧的，绝不阻塞调用者 */
+    private static void enqueue(byte[] f) {
+        if (f == null) return;
+        if (!TXQ.offer(f)) {
+            TXQ.poll();
+            TXQ.offer(f);
+        }
+    }
+
     /**
      * 透明管道：把 RC2 推上来的每一个 DUML 包原样转给电脑端。
      * RC2R 帧定长 256：magic(4) + cs(1) + ci(1) + flags(1) + 保留(1)
-     *                  + len(uint16 LE) + payload(最多 246)
-     * 每秒最多发 120 帧，超了直接丢，保证摇杆帧不被拖累。
+     *                    + len(uint16 LE) + payload(最多 246)
      */
     static void feedRaw(int cs, int ci, int flags, byte[] p) {
-        FileOutputStream o = dumpOut;
-        if (o == null) return;
+        if (dumpOut == null) return;
         long now = System.currentTimeMillis();
-        if (now - rawSecStamp > 1000L) {
-            rawSecStamp = now;
-            rawSecCount = 0;
+        boolean axis = (cs == 6 && ci == 174);
+        // 6/174 是摇杆+波轮的唯一来源，绝对不能和一堆诊断包抢配额。
+        // v25 之前是全局 120 帧/秒先到先得，包一多就把轴包淹了，
+        // PC 那边表现就是“原包 0、波轮不动”。
+        if (axis) {
+            if (now - axisSecStamp > 1000L) { axisSecStamp = now; axisSecCount = 0; }
+            if (axisSecCount >= 400) return;
+            axisSecCount++;
+        } else {
+            if (now - rawSecStamp > 1000L) { rawSecStamp = now; rawSecCount = 0; }
+            if (rawSecCount >= 120) return;
+            rawSecCount++;
         }
-        if (rawSecCount >= 120) return;
-        rawSecCount++;
         int n = p == null ? 0 : p.length;
         if (n > 246) n = 246;
         byte[] f = new byte[256];
@@ -179,12 +209,9 @@ public class GamepadService extends Service {
         rawSent++;
         rawKeySet.add(Integer.valueOf(((cs & 0xFF) << 16) | ((ci & 0xFF) << 8) | (flags & 0x03)));
         rawKeys = rawKeySet.size();
-        synchronized (WRITE_LOCK) {
-            try { o.write(f); } catch (Throwable ignore) {}
-        }
+        enqueue(f);
     }
 
-    /** 界面层按键：映射到 Xbox 位图 */
     public static void onUiKey(int keyCode, boolean down) {
         lastKeyCode = keyCode;
         int bit = keyBit(keyCode);
@@ -221,11 +248,10 @@ public class GamepadService extends Service {
         }
     }
 
-    /** 界面层轴：波轮写进 LT/RT 两个槽 */
     public static void onUiAxis(int axis, int value, int min, int max) {
         float span = (max - min) <= 0 ? 1f : (max - min);
-        float v = (value - min) / span;          // 0..1
-        float c = (v - 0.5f) * 2f;               // -1..1，中位为 0
+        float v = (value - min) / span;
+        float c = (v - 0.5f) * 2f;
         if (axis == 11 || axis == 17 || axis == 23) {
             ltRaw = (int) (Math.max(0f, c) * 65535f);
         } else if (axis == 14 || axis == 18 || axis == 22) {
@@ -243,6 +269,8 @@ public class GamepadService extends Service {
         f.addAction(ACTION_USB_PERMISSION);
         registerReceiver(receiver, f);
         Log.i(TAG, "service created, receiver registered");
+        // 注意：健康看门狗不能在这里起。onCreate 时 running 还是 false，
+        // 线程一进 while(running) 就退出——v25 就是这么变成摆设的。
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -255,14 +283,12 @@ public class GamepadService extends Service {
         running = true;
         statusText = "已启动，等待电脑连接…";
 
-        // 先看看是不是已经处于 accessory 模式（服务后启动的情况）
         UsbAccessory existing = findAttachedAccessory();
         if (existing != null) {
             Log.i(TAG, "already in accessory mode: " + existing.getModel());
             openAccessory(existing);
         }
 
-        // 没抓到就开个看门狗，每 1.5 秒再看一次（广播在部分固件上不派发）
         if (accOut == null) {
             watchThread = new Thread(new Runnable() {
                 @Override public void run() {
@@ -280,7 +306,6 @@ public class GamepadService extends Service {
                             openAccessory(acc);
                             if (accOut != null) return;
                         } else if (tick == 2) {
-                            // 第二次探测仍空，把状态暴露到界面方便诊断
                             statusText = statusText + " · 未枚举到配件";
                         }
                     }
@@ -290,7 +315,14 @@ public class GamepadService extends Service {
             watchThread.start();
         }
 
-        reader = new McuReader(new McuReader.Listener() {
+        reader = buildReader();
+        startTx();
+        startHealth();      // 必须在 running=true 之后，否则线程秒退
+        return START_STICKY;
+    }
+
+    private McuReader buildReader() {
+        return new McuReader(new McuReader.Listener() {
             @Override public void onAxes(int[] v) {
                 lastAxesAt = System.currentTimeMillis();
                 sendAxes(v);
@@ -317,7 +349,96 @@ public class GamepadService extends Service {
                 statusText = "摇杆通道就绪";
             }
         });
-        return START_STICKY;
+    }
+
+    /** 发送线程：唯一真正往 USB 写数据的地方 */
+    private void startTx() {
+        if (txRunning) return;
+        txRunning = true;
+        lastTxOk = System.currentTimeMillis();
+        txThread = new Thread(new Runnable() {
+            @Override public void run() { txLoop(); }
+        }, "rc2-acc-tx");
+        txThread.setDaemon(true);
+        txThread.start();
+    }
+
+    private void txLoop() {
+        while (running && txRunning) {
+            byte[] f;
+            try {
+                f = TXQ.poll(200, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                break;
+            }
+            if (f == null) continue;
+            FileOutputStream out = accOut;
+            if (out == null) continue;
+            try {
+                synchronized (WRITE_LOCK) {
+                    out.write(f);
+                }
+                lastTxOk = System.currentTimeMillis();
+                frameCount++;
+                if (frameCount % 100 == 1) {
+                    statusText = "转发中 · 帧 " + frameCount
+                            + (txDropped > 0 ? " · 丢 " + txDropped : "");
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "tx write failed: " + e);
+                closeAccessory();
+                statusText = "USB 断开，等待重连";
+                break;
+            } catch (Throwable t) {
+                Log.e(TAG, "txLoop", t);
+            }
+        }
+        txRunning = false;
+    }
+
+    /** 健康看门狗：USB 写不动 → 重开；摇杆没回调 → 重建 McuReader */
+    private void startHealth() {
+        if (healthRunning) return;
+        healthRunning = true;
+        healthThread = new Thread(new Runnable() {
+            @Override public void run() {
+                // 用 while(true) + 内部判断，不能写成 while(running)：
+                // 服务被叫停再起来时 running 会重新变 true，而线程已经退出了
+                while (true) {
+                    try { Thread.sleep(2000); } catch (InterruptedException ie) { break; }
+                    if (!running) continue;
+                    long now = System.currentTimeMillis();
+
+                    // 1) USB 有句柄但 4 秒一个字节都写不出去
+                    if (accOut != null && lastTxOk > 0 && now - lastTxOk > 4000) {
+                        Log.w(TAG, "发送通道 4 秒无成功写入，重开 accessory");
+                        statusText = "发送卡住，正在重连";
+                        closeAccessory();
+                        UsbAccessory acc = findAttachedAccessory();
+                        if (acc != null) openAccessory(acc);
+                        continue;
+                    }
+
+                    // 2) 摇杆 5 秒没有回调：Binder 侧卡死，重建读取器
+                    if (lastBeat > 0 && now - lastBeat > 5000) {
+                        if (readerRestarts < 40) {
+                            readerRestarts++;
+                            Log.w(TAG, "摇杆 5 秒无数据，重建 McuReader #" + readerRestarts);
+                            statusText = "摇杆通道重建 #" + readerRestarts;
+                            try { if (reader != null) reader.stop(); } catch (Throwable ignore) {}
+                            try { reader = buildReader(); } catch (Throwable t) {
+                                Log.e(TAG, "重建 McuReader 失败", t);
+                            }
+                            lastBeat = now;   // 给新一轮一个宽限期
+                        }
+                    }
+                }
+                healthRunning = false;
+            }
+        }, "rc2-health");
+        healthThread.setDaemon(true);
+        healthThread.start();
+        Log.i(TAG, "健康看门狗已启动");
     }
 
     private UsbAccessory findAttachedAccessory() {
@@ -347,7 +468,7 @@ public class GamepadService extends Service {
         }
     }
 
-    private void openAccessory(UsbAccessory acc) {
+    private synchronized void openAccessory(UsbAccessory acc) {
         if (acc == null) return;
         if (!usbManager.hasPermission(acc)) {
             requestAccessoryPermission(acc);
@@ -365,17 +486,24 @@ public class GamepadService extends Service {
             accOut = new FileOutputStream(fd);
             accIn = new FileInputStream(fd);
             dumpOut = accOut;
+
+            // 每一代读线程一个编号，老线程发现编号变了就自己退出，
+            // 否则重连几次就有几个线程同时读同一个 fd，帧会被撕开
+            final int gen = ++readGen;
+
+            // 接管瞬间：管道里可能残留上一轮的 RMBL，先划一段丢弃窗口
+            Rumble.arm(300);
+            TXQ.clear();
+            lastTxOk = System.currentTimeMillis();
+            startTx();
             statusText = "USB 已连接，正在转发摇杆";
 
-            // 读线程：解析 PC 发来的 VID0 视频帧，交给解码器
             readThread = new Thread(new Runnable() {
-                @Override public void run() {
-                    readLoop();
-                }
+                @Override public void run() { readLoop(gen); }
             }, "rc2-acc-read");
             readThread.setDaemon(true);
             readThread.start();
-            Log.i(TAG, "accessory opened, fd=" + fd);
+            Log.i(TAG, "accessory opened, fd=" + fd + "，已设置 300ms 震动丢弃窗口");
         } catch (Throwable t) {
             Log.e(TAG, "openAccessory", t);
             statusText = "accessory 异常: " + t;
@@ -399,22 +527,21 @@ public class GamepadService extends Service {
         return w[0] == 'V' && w[1] == 'I' && w[2] == 'D' && w[3] == '0';
     }
 
-    /** PC 下发的震动指令：'RMBL' + large(1) + small(1)，对应 Xbox 360 两个马达 */
     private static boolean isRmb(byte[] w) {
         return w[0] == 'R' && w[1] == 'M' && w[2] == 'B' && w[3] == 'L';
     }
 
     private final byte[] rmBuf = new byte[2];
 
-    /** 流式解析：'VID0' + uint32 长度 + NAL，或 'RMBL' + 2 字节马达强度 */
-    private void readLoop() {
+    private void readLoop(int gen) {
         FileInputStream in = accIn;
         if (in == null) return;
         byte[] win = new byte[4];
+        byte[] myVid = new byte[256 * 1024];
         long resync = 0, frames = 0, rumbleFrames = 0;
         try {
             if (!readFully(in, win, 0, 4)) return;
-            while (running) {
+            while (running && gen == readGen) {
                 if (isVid(win)) {
                     if (!readFully(in, lenBuf, 0, 4)) return;
                     int len = (lenBuf[0] & 0xFF) | ((lenBuf[1] & 0xFF) << 8)
@@ -424,9 +551,9 @@ public class GamepadService extends Service {
                         if (!readFully(in, win, 0, 4)) return;
                         continue;
                     }
-                    if (vidBuf.length < len) vidBuf = new byte[len];
-                    if (!readFully(in, vidBuf, 0, len)) return;
-                    video.push(vidBuf, len);
+                    if (myVid.length < len) myVid = new byte[len];
+                    if (!readFully(in, myVid, 0, len)) return;
+                    video.push(myVid, len);
                     frames++;
                     if (frames % 60 == 0) {
                         statusText = "视频 " + frames + " 片 · 解码 " + video.decoded;
@@ -440,7 +567,6 @@ public class GamepadService extends Service {
                                 + " · 指令 " + Rumble.packets;
                     }
                 } else {
-                    // 非帧头：左移一字节继续找
                     win[0] = win[1]; win[1] = win[2]; win[2] = win[3];
                     if (!readFully(in, win, 3, 1)) return;
                     if (++resync > 2000000L) { Log.w(TAG, "错位太多，放弃"); return; }
@@ -455,8 +581,11 @@ public class GamepadService extends Service {
         }
     }
 
-    private void closeAccessory() {
+    private synchronized void closeAccessory() {
         dumpOut = null;
+        txRunning = false;
+        readGen++;          // 让上一代读线程立刻失效，别和新的抢同一个 fd
+        TXQ.clear();
         try { Rumble.stop(); } catch (Throwable ignore) {}
         try { if (accIn != null) accIn.close(); } catch (Throwable ignore) {}
         try { if (accOut != null) accOut.close(); } catch (Throwable ignore) {}
@@ -468,47 +597,30 @@ public class GamepadService extends Service {
     private final byte[] frame = new byte[FRAME_LEN];
     private final byte[] extra = new byte[FRAME_LEN];
 
+    /** 只入队，不写盘——写盘交给 tx 线程，回调线程绝不被 USB 拖住 */
     private void sendAxes(int[] v) {
-        FileOutputStream out = accOut;
         if (v == null || v.length < 6) return;
-        // 无论有没有 accessory，都把最近值暴露给界面
         lastAxes = v.clone();
         lastBeat = System.currentTimeMillis();
-        if (out == null) return;
-        frame[0] = 'R'; frame[1] = 'C'; frame[2] = '2'; frame[3] = 'A';
+        if (accOut == null) return;
+        byte[] f = new byte[FRAME_LEN];
+        f[0] = 'R'; f[1] = 'C'; f[2] = '2'; f[3] = 'A';
         int s = seq.incrementAndGet();
-        frame[4] = (byte) (s & 0xFF);
-        frame[5] = (byte) ((s >> 8) & 0xFF);
-        frame[6] = (byte) ((s >> 16) & 0xFF);
-        frame[7] = (byte) ((s >> 24) & 0xFF);
+        f[4] = (byte) (s & 0xFF);
+        f[5] = (byte) ((s >> 8) & 0xFF);
+        f[6] = (byte) ((s >> 16) & 0xFF);
+        f[7] = (byte) ((s >> 24) & 0xFF);
         for (int i = 0; i < 6; i++) {
             int val;
             if (i < 4) val = v[i] & 0xFFFF;
             else if (i == 4) val = ltRaw & 0xFFFF;
             else val = rtRaw & 0xFFFF;
-            frame[8 + i * 2] = (byte) (val & 0xFF);
-            frame[9 + i * 2] = (byte) ((val >> 8) & 0xFF);
+            f[8 + i * 2] = (byte) (val & 0xFF);
+            f[9 + i * 2] = (byte) ((val >> 8) & 0xFF);
         }
-        try {
-            synchronized (WRITE_LOCK) {
-                out.write(frame);
-            }
-            frameCount++;
-            if (frameCount % 100 == 1) {
-                statusText = "转发中 · 帧 " + frameCount;
-            }
-        } catch (IOException e) {
-            // 写失败通常意味着 PC 端断开
-            Log.w(TAG, "write failed: " + e);
-            closeAccessory();
-            statusText = "USB 断开，等待重连";
-        }
+        enqueue(f);
     }
 
-    /**
-     * 按钮帧，同样 20 字节，magic 换成 RC2K，PC 端按 magic 分流。
-     * 0..3 "RC2K" 4..7 seq 8..11 buttons 12..13 lt 14..15 rt 16..19 保留
-     */
     private void sendButtons(FileOutputStream out) {
         extra[0] = 'R'; extra[1] = 'C'; extra[2] = '2'; extra[3] = 'K';
         int s = seq.incrementAndGet();
@@ -525,12 +637,7 @@ public class GamepadService extends Service {
         extra[13] = (byte) ((ltRaw >> 8) & 0xFF);
         extra[14] = (byte) (rtRaw & 0xFF);
         extra[15] = (byte) ((rtRaw >> 8) & 0xFF);
-        try {
-            out.write(extra);
-        } catch (IOException e) {
-            Log.w(TAG, "btn write failed: " + e);
-            closeAccessory();
-        }
+        enqueue(extra.clone());
     }
 
     private Notification buildNotification() {
