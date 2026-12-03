@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <usb-accessory
+        manufacturer="RC2Bridge"
+        model="RC2Pad"
+        version="1.0" />
+</resources>
